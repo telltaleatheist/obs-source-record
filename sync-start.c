@@ -173,23 +173,49 @@ void sync_start_enqueue(obs_output_t *output, const char *name, const char *path
 
 /* ---------- report ---------- */
 
-static void clear_report(void)
+/* The report's state, detached from the globals so it can be torn down
+ * without report_mutex held.
+ *
+ * libobs calls on_packet with the output's packet-callback lock held, and
+ * on_packet then takes report_mutex. obs_output_add/remove_packet_callback
+ * take that same libobs lock, so calling them while holding report_mutex is a
+ * lock-order inversion: Stop Recording froze OBS whenever a late video packet
+ * was in flight (main thread in remove_packet_callback, audio thread in
+ * on_packet). Callbacks are therefore only added or removed with report_mutex
+ * free. Once remove_packet_callback returns, libobs will not call on_packet
+ * with that param again, so the timed_file can be freed. */
+struct detached_report {
+	DARRAY(struct timed_file *) files;
+	obs_output_t *master_output;
+};
+
+/* Called with report_mutex held: moves the report out of the globals. The
+ * master's callback still points at the static `master`; its first-frame
+ * stamp is only ever written once, so a late packet there is harmless. */
+static void detach_report_locked(struct detached_report *out)
 {
-	for (size_t i = 0; i < files.num; i++) {
-		struct timed_file *f = files.array[i];
+	da_init(out->files);
+	da_move(out->files, files);
+	out->master_output = master_output;
+	master_output = NULL;
+}
+
+/* Called WITHOUT report_mutex. */
+static void free_detached_report(struct detached_report *r)
+{
+	for (size_t i = 0; i < r->files.num; i++) {
+		struct timed_file *f = r->files.array[i];
 		obs_output_remove_packet_callback(f->output, on_packet, f);
 		obs_output_release(f->output);
 		bfree(f->name);
 		bfree(f->path);
 		bfree(f);
 	}
-	da_free(files);
-	if (master_output) {
-		obs_output_remove_packet_callback(master_output, on_packet, &master);
-		obs_output_release(master_output);
-		master_output = NULL;
+	da_free(r->files);
+	if (r->master_output) {
+		obs_output_remove_packet_callback(r->master_output, on_packet, &master);
+		obs_output_release(r->master_output);
 	}
-	memset(&master, 0, sizeof(master));
 }
 
 static void json_string(struct dstr *out, const char *s)
@@ -273,17 +299,28 @@ void sync_start_frontend_event(int event)
 		if (expected > 0 && pthread_create(&thread, NULL, watchdog_thread, (void *)(intptr_t)gen) == 0)
 			pthread_detach(thread);
 
+		struct detached_report old;
 		pthread_mutex_lock(&report_mutex);
-		clear_report();
-		master_output = obs_frontend_get_recording_output();
-		if (master_output)
-			obs_output_add_packet_callback(master_output, on_packet, &master);
+		detach_report_locked(&old);
 		pthread_mutex_unlock(&report_mutex);
+		free_detached_report(&old);
+
+		/* The old master callback is gone, so `master` can be reset before the
+		 * new one is added; the add happens outside report_mutex (see above). */
+		obs_output_t *rec = obs_frontend_get_recording_output();
+		pthread_mutex_lock(&report_mutex);
+		memset(&master, 0, sizeof(master));
+		master_output = rec;
+		pthread_mutex_unlock(&report_mutex);
+		if (rec)
+			obs_output_add_packet_callback(rec, on_packet, &master);
 	} else if (event == OBS_FRONTEND_EVENT_RECORDING_STOPPED) {
+		struct detached_report old;
 		pthread_mutex_lock(&report_mutex);
 		write_report();
-		clear_report();
+		detach_report_locked(&old);
 		pthread_mutex_unlock(&report_mutex);
+		free_detached_report(&old);
 	}
 }
 
@@ -306,9 +343,11 @@ void sync_start_init(int (*count_expected)(void))
 void sync_start_free(void)
 {
 	obs_frontend_remove_event_callback(frontend_cb, NULL);
+	struct detached_report old;
 	pthread_mutex_lock(&report_mutex);
-	clear_report();
+	detach_report_locked(&old);
 	pthread_mutex_unlock(&report_mutex);
+	free_detached_report(&old);
 	da_free(pending);
 	pthread_mutex_destroy(&pending_mutex);
 	pthread_mutex_destroy(&report_mutex);
